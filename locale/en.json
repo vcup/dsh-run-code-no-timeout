@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Run code without timeout",
+    "description": "Removes the timeout control from run_code and runs each run_code program without a timeout deadline. Only run_code changes: other tools, nested tool timeouts, and cancellation stay unchanged."
+  }
+}
