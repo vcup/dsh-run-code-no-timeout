@@ -8,12 +8,14 @@
  *   derives from `runtime.timeout` (currently `timeoutMs`).
  * - It compares the schema with and without that surface to learn the current
  *   timeout control argument names instead of hard-coding them.
- * - It wraps the `run_code` definition in the execution host registry, removing
- *   those arguments from calls and forcing the runtime's `resolve` request and
+ * - It wraps `run_code` entries returned by the base tool root, removing those
+ *   arguments from calls and forcing the runtime's `resolve` request and
  *   returned spec to `timeoutMs: null` while that `run_code` call executes.
  *
  * Other tools, their schemas and deadlines, and cancelling `run_code` through
- * its call signal are unchanged.
+ * its call signal are unchanged. The wrapper reads the selected root below any
+ * execution host registry, so it does not occupy the scope's host registry
+ * slot and composes with registries such as `tool-exec-host`.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 
@@ -32,8 +34,17 @@ const TIMEOUT_PROPERTY = 'timeout'
 /** Runtime method that resolves a run request into a run spec. */
 const RESOLVE_METHOD = 'resolve'
 
+/** Tools service method that resolves the root below any execution host registry. */
+const SELECT_BASE_ROOT_METHOD = 'selectBaseRoot'
+
 /** Cordis's symbol for the raw object behind a traceable service proxy. */
 const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
+/** Active runtime patches by raw runtime object. */
+const runtimePatches = new WeakMap()
+
+/** Active tools-service root lookup patches by raw tools object. */
+const toolPatches = new WeakMap()
 
 /** Error marker used for diagnostics that name the plugin as the failing owner. */
 class RunCodeNoTimeoutError extends Error {
@@ -68,37 +79,37 @@ function isRecord(value) {
 }
 
 /**
- * Temporarily patch one runtime property on its raw target and return an
+ * Replace one property with an own configurable property and return its
  * idempotent restore function.
  *
- * The property is installed as an own configurable property on the raw target,
- * preserving the original accessor or value behind the wrapper. If installing a
- * later property fails, earlier properties are restored before the error is
- * rethrown.
- * @param raw - raw runtime object, not its Cordis proxy.
- * @param key - property to replace.
+ * The property may be absent when `optional` is true; otherwise an absent
+ * property, a non-configurable own property, or a missing extensibility for an
+ * inherited property fails.
+ * @param raw - object whose property is replaced.
+ * @param key - property key.
  * @param make - creates the replacement descriptor from the original descriptor.
- * @param optional - whether an absent property is left alone instead of failing.
- * @returns a restore function that reinstalls the original own descriptor or deletes the own override.
- * @throws RunCodeNoTimeoutError when the property cannot be overridden safely.
+ * @param optional - whether an absent property is left alone.
+ * @param subject - service label used in diagnostics.
+ * @returns the installed flag and the idempotent restore function.
+ * @throws RunCodeNoTimeoutError when the property cannot be replaced safely.
  */
-function patchRuntimeProperty(raw, key, make, optional = false) {
-  if (!Object.isExtensible(raw)) {
-    throw new RunCodeNoTimeoutError(
-      `PTC runtime ${JSON.stringify(String(key))} cannot be patched because the runtime object is not extensible`,
-    )
-  }
+function patchOwnProperty(raw, key, make, optional, subject) {
   const original = findDescriptor(raw, key)
   if (original === undefined) {
-    if (optional) return () => {}
+    if (optional) return { installed: false, restore: () => {} }
     throw new RunCodeNoTimeoutError(
-      `PTC runtime does not provide ${JSON.stringify(String(key))}; expected the installed PTC runtime contract`,
+      `${subject} does not provide ${JSON.stringify(String(key))}; expected the installed DSH contract`,
     )
   }
   const ownBefore = Reflect.getOwnPropertyDescriptor(raw, key)
   if (ownBefore?.configurable === false) {
     throw new RunCodeNoTimeoutError(
-      `PTC runtime ${JSON.stringify(String(key))} is non-configurable, so the timeout behavior cannot be changed`,
+      `${subject} ${JSON.stringify(String(key))} is non-configurable, so it cannot be patched`,
+    )
+  }
+  if (!Object.isExtensible(raw) && ownBefore === undefined) {
+    throw new RunCodeNoTimeoutError(
+      `${subject} ${JSON.stringify(String(key))} cannot be patched because the service object is not extensible`,
     )
   }
   const replacement = make(original)
@@ -106,21 +117,62 @@ function patchRuntimeProperty(raw, key, make, optional = false) {
   if (replacement.enumerable === undefined) replacement.enumerable = original.enumerable ?? false
   Object.defineProperty(raw, key, replacement)
   let restored = false
-  return () => {
-    if (restored) return
-    restored = true
-    if (ownBefore === undefined) delete raw[key]
-    else Object.defineProperty(raw, key, ownBefore)
+  return {
+    installed: true,
+    restore() {
+      if (restored) return
+      restored = true
+      if (ownBefore === undefined) delete raw[key]
+      else Object.defineProperty(raw, key, ownBefore)
+    },
   }
+}
+
+/**
+ * Whether any active instance hides the runtime timeout for a schema read.
+ * @param state - active runtime patch state.
+ * @returns true while at least one instance is reading a schema.
+ */
+function hidesSchemaTimeout(state) {
+  for (const instance of state.instances) {
+    if (instance.schemaOmit.getStore() === true) return true
+  }
+  return false
+}
+
+/**
+ * Whether any active instance is executing a `run_code` call without a deadline.
+ * @param state - active runtime patch state.
+ * @returns true while at least one instance runs `run_code`.
+ */
+function executesWithoutDeadline(state) {
+  for (const instance of state.instances) {
+    if (instance.executionNoDeadline.getStore() === true) return true
+  }
+  return false
+}
+
+/**
+ * Remove one runtime patch instance, restoring both properties after the last one.
+ * @param raw - raw runtime object.
+ * @param state - active runtime patch state.
+ * @param instance - instance to remove.
+ */
+function removeRuntimeInstance(raw, state, instance) {
+  state.instances.delete(instance)
+  if (state.instances.size > 0) return
+  runtimePatches.delete(raw)
+  state.resolveInstall.restore()
+  state.timeoutInstall.restore()
 }
 
 /**
  * Install the timeout-removing runtime view for `run_code`.
  *
- * The returned disposer is idempotent and restores both runtime properties.
- * `schemaOmit` hides `runtime.timeout` only during schema inspection;
- * `executionNoDeadline` forces resolved run requests and specs to
- * `timeoutMs: null` during a `run_code` execution.
+ * The returned disposer is idempotent and restores both runtime properties when
+ * the last active instance is disposed. `schemaOmit` hides `runtime.timeout`
+ * only during schema inspection; `executionNoDeadline` forces resolved run
+ * requests and specs to `timeoutMs: null` during a `run_code` execution.
  * @param root - plugin context whose `ptcRuntime` service is patched.
  * @param schemaOmit - async-local flag for schema reads.
  * @param executionNoDeadline - async-local flag for `run_code` execution.
@@ -134,18 +186,24 @@ function patchRuntime(root, schemaOmit, executionNoDeadline) {
     )
   }
   const raw = runtime[CORDIS_ORIGINAL] ?? runtime
+  const instance = { schemaOmit, executionNoDeadline }
+  let state = runtimePatches.get(raw)
+  if (state !== undefined) {
+    state.instances.add(instance)
+    return () => removeRuntimeInstance(raw, state, instance)
+  }
 
-  const restoreTimeout = patchRuntimeProperty(raw, TIMEOUT_PROPERTY, (original) => ({
-    get() {
-      if (schemaOmit.getStore() === true) return undefined
-      if (typeof original.get === 'function') return Reflect.apply(original.get, this, [])
-      return original.value
-    },
-  }), true)
-
-  let restoreResolve
+  state = { raw, instances: new Set([instance]) }
+  runtimePatches.set(raw, state)
   try {
-    restoreResolve = patchRuntimeProperty(raw, RESOLVE_METHOD, (original) => {
+    state.timeoutInstall = patchOwnProperty(raw, TIMEOUT_PROPERTY, (original) => ({
+      get() {
+        if (hidesSchemaTimeout(state)) return undefined
+        if (typeof original.get === 'function') return Reflect.apply(original.get, this, [])
+        return original.value
+      },
+    }), true, 'PTC runtime')
+    state.resolveInstall = patchOwnProperty(raw, RESOLVE_METHOD, (original) => {
       const resolve = typeof original.get === 'function'
         ? Reflect.apply(original.get, raw, [])
         : original.value
@@ -157,7 +215,7 @@ function patchRuntime(root, schemaOmit, executionNoDeadline) {
       return {
         writable: true,
         value: function patchedResolve(request) {
-          if (executionNoDeadline.getStore() !== true) {
+          if (!executesWithoutDeadline(state)) {
             return Reflect.apply(resolve, this, [request])
           }
           const forceNoDeadline = (value) => (isRecord(value) ? { ...value, timeoutMs: null } : value)
@@ -166,23 +224,146 @@ function patchRuntime(root, schemaOmit, executionNoDeadline) {
           return forceNoDeadline(spec)
         },
       }
-    })
+    }, false, 'PTC runtime')
   } catch (error) {
-    restoreTimeout()
+    state.timeoutInstall?.restore()
+    state.resolveInstall?.restore()
+    runtimePatches.delete(raw)
     throw error
   }
+  return () => removeRuntimeInstance(raw, state, instance)
+}
 
-  let restored = false
-  return () => {
-    if (restored) return
-    restored = true
-    restoreResolve()
-    restoreTimeout()
+/**
+ * Remove one tools-service wrapper, restoring the base-root lookup after the last one.
+ * @param raw - raw tools service object.
+ * @param state - active tools patch state.
+ * @param transform - wrapper to remove.
+ */
+function removeToolTransform(raw, state, transform) {
+  const index = state.transforms.indexOf(transform)
+  if (index === -1) return
+  state.transforms.splice(index, 1)
+  if (state.transforms.length > 0) return
+  toolPatches.delete(raw)
+  state.install.restore()
+}
+
+/**
+ * Tell tool observers that the offered entries changed. `ctx.tools.setRoot()`
+ * and `ctx.tools.setHosts()` emit this event, so the plugin emits it as well
+ * when its wrapper starts or stops changing `run_code`.
+ * @param ctx - plugin context that publishes the event.
+ */
+function notifyToolsChanged(ctx) {
+  if (typeof ctx.emit === 'function') ctx.emit('tools/change')
+}
+
+/**
+ * Wrap the base root so every `run_code` entry it offers is a stable copy
+ * that omits and ignores its timeout control.
+ *
+ * The wrapper is installed on the tools service's base-root lookup, below any
+ * execution host registry. A host registry therefore derives its own entries
+ * from the already timeout-free copy and keeps its own argument and target
+ * behavior.
+ * @param schemaOmit - async-local flag for schema reads.
+ * @param executionNoDeadline - async-local flag for `run_code` execution.
+ * @returns a transform from the selected root view to its `run_code`-wrapped view.
+ */
+function createRootTransform(schemaOmit, executionNoDeadline) {
+  const copies = new WeakMap()
+  const wrapDefinition = (definition) => {
+    if (definition === undefined || definition === null || definition.name !== RUN_CODE_NAME) {
+      return definition
+    }
+    let copy = copies.get(definition)
+    if (copy === undefined) {
+      copy = createRunCodeDefinition(definition, schemaOmit, executionNoDeadline)
+      copies.set(definition, copy)
+    }
+    return copy
+  }
+  return (root) => {
+    if (root === undefined || root === null || typeof root.get !== 'function' || typeof root.getAll !== 'function') {
+      throw new RunCodeNoTimeoutError('the selected tool root must provide get() and getAll()')
+    }
+    return {
+      get(name, scope) {
+        return wrapDefinition(root.get(name, scope))
+      },
+      getAll(scope) {
+        return Array.from(root.getAll(scope), wrapDefinition)
+      },
+    }
   }
 }
 
 /**
- * Wrap the model-facing `run_code` definition that a host registry offers.
+ * Wrap the tools service's base-root lookup so it offers `run_code` copies.
+ *
+ * The wrapper does not select a root or a host registry, so another plugin can
+ * still select an execution host registry in the same scope. Multiple active
+ * instances share one lookup wrapper and restore the original lookup after the
+ * last one is disposed.
+ * @param tools - tools service, possibly a Cordis proxy.
+ * @param transform - root transform to apply.
+ * @returns the idempotent restore function for this transform.
+ * @throws RunCodeNoTimeoutError when the service cannot be wrapped safely.
+ */
+function patchToolsService(tools, transform) {
+  if (tools === undefined || tools === null) {
+    throw new RunCodeNoTimeoutError('tools service is unavailable; load a tool registry before this plugin')
+  }
+  const raw = tools[CORDIS_ORIGINAL] ?? tools
+  let state = toolPatches.get(raw)
+  if (state !== undefined) {
+    state.transforms.push(transform)
+    return () => removeToolTransform(raw, state, transform)
+  }
+
+  const original = findDescriptor(raw, SELECT_BASE_ROOT_METHOD)
+  if (original === undefined) {
+    throw new RunCodeNoTimeoutError(
+      `the tools service does not provide ${JSON.stringify(SELECT_BASE_ROOT_METHOD)}; expected the installed DSH tools contract`,
+    )
+  }
+  if (typeof original.get !== 'function' && typeof original.value !== 'function') {
+    throw new RunCodeNoTimeoutError(
+      `the tools service ${JSON.stringify(SELECT_BASE_ROOT_METHOD)} must be a function`,
+    )
+  }
+  state = { raw, transforms: [transform] }
+  try {
+    state.install = patchOwnProperty(raw, SELECT_BASE_ROOT_METHOD, (descriptor) => {
+      const readOriginal = (self) => (typeof descriptor.get === 'function'
+        ? Reflect.apply(descriptor.get, self, [])
+        : descriptor.value)
+      return {
+        writable: true,
+        value: function patchedSelectBaseRoot(scope) {
+          const base = readOriginal(this)
+          if (typeof base !== 'function') {
+            throw new RunCodeNoTimeoutError(
+              `the tools service ${JSON.stringify(SELECT_BASE_ROOT_METHOD)} must be a function`,
+            )
+          }
+          let root = Reflect.apply(base, this, [scope])
+          for (const current of state.transforms) root = current(root, scope)
+          return root
+        },
+      }
+    }, false, 'tools service')
+  } catch (error) {
+    toolPatches.delete(raw)
+    throw error
+  }
+  toolPatches.set(raw, state)
+  return () => removeToolTransform(raw, state, transform)
+}
+
+/**
+ * Wrap the model-facing `run_code` definition offered by the selected root.
  *
  * The copy keeps the original prototype, descriptors, getters, callbacks, and
  * symbols. Its `parameters` getter reads the original definition's schema while
@@ -303,86 +484,10 @@ function createRunCodeDefinition(definition, schemaOmit, executionNoDeadline) {
 }
 
 /**
- * Tool host registry that offers every root tool unchanged except `run_code`,
- * which it offers as a stable copy that omits and ignores timeout controls.
- */
-class RunCodeNoTimeoutHosts {
-  /**
-   * @param schemaOmit - async-local flag hiding the timeout schema surface.
-   * @param executionNoDeadline - async-local flag forcing `run_code` to have no deadline.
-   */
-  constructor(schemaOmit, executionNoDeadline) {
-    this.schemaOmit = schemaOmit
-    this.executionNoDeadline = executionNoDeadline
-    /** @type {{ get: Function, getAll: Function } | undefined} */
-    this.view = undefined
-    /** @type {WeakMap<object, object>} */
-    this.offered = new WeakMap()
-  }
-
-  /**
-   * @throws Error always: this host registry owns no tools and only rewrites included root entries.
-   */
-  register() {
-    throw new RunCodeNoTimeoutError(
-      'a run_code timeout host registry has no tools of its own; register tools through ctx.tools',
-    )
-  }
-
-  /**
-   * Include the roots view once; `ctx.tools.setHosts()` supplies it.
-   * @param roots - root view supplying entries for each viewing scope.
-   * @returns the disposer that removes this inclusion.
-   * @throws Error when a view is already included.
-   */
-  include(roots) {
-    if (this.view !== undefined) {
-      throw new RunCodeNoTimeoutError('a run_code timeout host registry includes one roots view')
-    }
-    if (roots === null || typeof roots !== 'object' || typeof roots.get !== 'function' || typeof roots.getAll !== 'function') {
-      throw new RunCodeNoTimeoutError('included roots view must provide get() and getAll()')
-    }
-    const view = roots
-    this.view = view
-    return () => {
-      if (this.view === view) this.view = undefined
-    }
-  }
-
-  /**
-   * Offer one root definition, preserving unrelated identities and caching the
-   * single copy used for `run_code`.
-   * @param definition - root definition.
-   * @returns the offered definition.
-   */
-  offer(definition) {
-    if (definition.name !== RUN_CODE_NAME) return definition
-    let copy = this.offered.get(definition)
-    if (copy === undefined) {
-      copy = createRunCodeDefinition(definition, this.schemaOmit, this.executionNoDeadline)
-      this.offered.set(definition, copy)
-    }
-    return copy
-  }
-
-  /** @param name - entry name. @param scope - viewing scope. @returns the offered entry. */
-  get(name, scope) {
-    const definition = this.view?.get(name, scope)
-    return definition === undefined ? undefined : this.offer(definition)
-  }
-
-  /** @param scope - viewing scope. @returns offered entries in root order. */
-  getAll(scope) {
-    const definitions = this.view?.getAll(scope) ?? []
-    return definitions.map((definition) => this.offer(definition))
-  }
-}
-
-/**
- * Patch the PTC runtime and select the `run_code` timeout-removing host registry
- * for this plugin's lifetime.
+ * Patch the PTC runtime and wrap the tools service's base-root lookup so
+ * `run_code` loses its timeout control for this plugin's lifetime.
  * @param ctx - plugin context; `ptcRuntime` and `tools` are injected.
- * @returns the effect disposer that removes the host registry and restores the runtime.
+ * @returns the effect disposer that removes the wrapper and restores the runtime.
  */
 export function apply(ctx) {
   const schemaOmit = new AsyncLocalStorage()
@@ -390,9 +495,21 @@ export function apply(ctx) {
 
   return ctx.effect(function* () {
     const restoreRuntime = patchRuntime(ctx, schemaOmit, executionNoDeadline)
-    yield restoreRuntime
-    const hosts = new RunCodeNoTimeoutHosts(schemaOmit, executionNoDeadline)
-    const removeHosts = ctx.tools.setHosts(hosts)
-    yield removeHosts
+    let restoreTools
+    try {
+      restoreTools = patchToolsService(ctx.tools, createRootTransform(schemaOmit, executionNoDeadline))
+    } catch (error) {
+      restoreRuntime()
+      throw error
+    }
+    yield () => {
+      try {
+        restoreTools()
+        restoreRuntime()
+      } finally {
+        notifyToolsChanged(ctx)
+      }
+    }
+    notifyToolsChanged(ctx)
   }, 'dsh-run-code-no-timeout')
 }

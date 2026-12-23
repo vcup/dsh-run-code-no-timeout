@@ -9,16 +9,29 @@ A host-only DeepSeek Harness plugin that removes the timeout control from `run_c
 - **Calls that still pass the control.** The timeout argument is removed from the call before `run_code` validates or executes it. Invalid or stale timeout values therefore do not fail a call; they are ignored.
 - **Cancellation and other tools.** Aborting a call through its signal still stops `run_code`. Other tools, their schemas, their deadlines, and nested tool timeouts are not changed.
 
+## Composition with execution hosts
+
+The plugin does not select a tool host registry and does not use `ctx.tools.setHosts()`. It wraps the selected tool root below any execution-host registry, so `tool-exec-host` can select its registry in the same scope and both plugins apply their changes:
+
+- Load order does not matter: loading this plugin before or after `tool-exec-host` produces the same `run_code` entry.
+- In the `parameter` style, `run_code` keeps the host argument of `tool-exec-host` while its timeout control is gone.
+- In the `switch` style, `run_code` keeps its host binding and loses only the timeout control.
+- Other tools and other execution-host behavior, including host validation, stay unchanged.
+- Disposing this plugin restores the timeout control while `tool-exec-host` remains active; disposing `tool-exec-host` leaves this plugin's change in place.
+
+The plugin also emits `tools/change` when it starts and stops changing `run_code`, so observers refresh their view of the offered entries.
+
 ## Compatibility and adaptation
 
 The plugin does not hard-code the timeout parameter name. It reads the `run_code` parameter schema with and without the runtime's timeout surface and treats the property that disappears as the timeout control. When the installed PTC registry names or structures that control differently while still deriving it from `runtime.timeout`, the plugin removes and ignores the new property automatically. The runtime request and resolved spec are always forced to `timeoutMs: null` for `run_code` calls.
 
-Tested against DSH `0.3.0-rc.3` with the installed Node PTC runtime and `dsh-tool-registry-ptc`.
+Tested against DSH `0.3.0-rc.3` with the installed Node PTC runtime, `dsh-tool-registry-ptc`, `dsh-tool-registry-native`, and `dsh-tool-exec-host`.
 
 Limitations:
 
-- Changes only the exact tool name `run_code`. Renaming the tool, replacing `ptcRuntime`/`resolve`/`timeout`, or removing the `tools.setHosts` seam requires a plugin update.
-- Uses the single execution-host registry slot of the calling scope (`ctx.tools.setHosts`). It cannot be combined with another plugin that selects a host registry in the same scope, such as `tool-exec-host`.
+- Changes only the exact tool name `run_code`. Renaming the tool, or replacing the `ptcRuntime`/`resolve`/`timeout` contract or the `tools` service's base-root lookup (`selectBaseRoot`), requires a plugin update. A missing or non-configurable seam fails activation with an actionable error and rolls back the runtime change.
+- Uses internal DSH seams (`tools` service `selectBaseRoot`, `ptcRuntime.timeout`, and `ptcRuntime.resolve`) rather than a public extension point. They are verified against the tested DSH version and may change in a later release.
+- Forces the `timeoutMs` field of the runtime request and resolved spec. A runtime that renames that field would need a plugin update.
 - The plugin does not modify the PTC registry, runtime source, or profile configuration.
 - No browser UI is added; it is a host-only bundle with no dependencies or build step.
 
@@ -30,4 +43,4 @@ Install the package directory as a bundle through DSH Plugin Manager, or add it 
 node --test test/*.test.mjs
 ```
 
-The tests use the installed DSH packages (`@deepseek-ai/cordis`, `dsh-tools`, `dsh-tool-registry-ptc`, `dsh-ptc-runtime`, `dsh-session-data-persisted`, `dsh-session-projection`, `dsh-system-prompt`). Set `DSH_NODE_MODULES` to the directory containing `@deepseek-ai` packages if it is not the default installation path.
+The tests use the installed DSH packages (`@deepseek-ai/cordis`, `dsh-tools`, `dsh-tool-registry-ptc`, `dsh-tool-registry-native`, `dsh-tool-exec-host`, `dsh-ptc-runtime`, `dsh-session-data-persisted`, `dsh-session-projection`, `dsh-system-prompt`). Set `DSH_NODE_MODULES` to the directory containing `@deepseek-ai` packages if it is not the default installation path.

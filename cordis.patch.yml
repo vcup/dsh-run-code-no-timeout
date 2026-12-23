@@ -1,5 +1,6 @@
-# Bundle patch layer: the row loads the host plugin, which wraps the selected
-# PTC registry's run_code entry and removes its timeout control.
+# Bundle patch layer: the row loads the host plugin, which wraps the run_code
+# entry of the tool root selected below any execution host registry and removes
+# its timeout control.
 - insert:
     - id: run-code-no-timeout
       name: dsh-run-code-no-timeout

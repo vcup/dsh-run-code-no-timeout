@@ -20,9 +20,14 @@ const { Context } = await dshModule('cordis')
 const SessionData = (await dshModule('dsh-session-data-persisted')).default
 const SessionProjections = (await dshModule('dsh-session-projection')).default
 const SystemPrompt = (await dshModule('dsh-system-prompt')).default
-const ToolRuntime = (await dshModule('dsh-tools')).default
+const toolsModule = await dshModule('dsh-tools')
+const ToolRuntime = toolsModule.default
+const { defineTool } = toolsModule
 const PtcRuntime = (await dshModule('dsh-ptc-runtime')).default
 const PtcPlugin = await dshModule('dsh-tool-registry-ptc')
+const NativeRoot = await dshModule('dsh-tool-registry-native')
+const ToolExecHost = await dshModule('dsh-tool-exec-host')
+const { ToolStep } = await import(pathToFileURL(join(DSH_PACKAGES, '@deepseek-ai', 'dsh-tools', 'lib', 'pipeline.js')).href)
 
 class FakeRuntime extends PtcRuntime {
   language = 'typescript'
@@ -53,14 +58,15 @@ class FakeRuntime extends PtcRuntime {
   }
 }
 
-async function makeContext(Runtime = FakeRuntime) {
+async function makeContext(Runtime = FakeRuntime, options = {}) {
   const ctx = new Context()
   await ctx.plugin(SessionData)
   await ctx.plugin(SessionProjections)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(Runtime)
-  await ctx.plugin(PtcPlugin)
+  if (options.root === 'native') await ctx.plugin(NativeRoot)
+  else if (options.root !== false) await ctx.plugin(PtcPlugin)
   return ctx
 }
 
@@ -68,6 +74,34 @@ async function applyPlugin(ctx) {
   const fiber = ctx.plugin(plugin)
   await fiber
   return fiber
+}
+
+/** Provide the execution-host services tool-exec-host injects. */
+function provideExecHosts(ctx) {
+  ctx.provide('execHosts', {
+    list: () => [{ handle: 'build', displayName: 'Build box' }],
+    handle: (value) => value,
+    define: () => () => { throw new Error('exec host define is not used') },
+  })
+  ctx.provide('workingDirectory', { get: () => process.cwd(), host: () => undefined })
+}
+
+/** Load tool-exec-host in one style over the context's current root. */
+async function applyExecHost(ctx, style = 'parameter') {
+  const config = style === 'parameter'
+    ? { style, parameter: 'host', allowHostSwitch: false }
+    : { style, allowHostSwitch: false }
+  const fiber = ctx.plugin(ToolExecHost, ToolExecHost.Config(config))
+  await fiber
+  return fiber
+}
+
+/** Run one native tool through the tools service. */
+async function executeTool(ctx, name, args) {
+  return ctx.tools.execute({
+    signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: 'call-1', name, arguments: JSON.stringify(args) }],
+  })
 }
 
 function rawRuntime(ctx) {
@@ -262,14 +296,58 @@ describe('plugin lifecycle', () => {
       },
       effect,
       tools: {
-        setHosts() {
-          throw new Error('setHosts must not be reached after a failed runtime patch')
+        selectBaseRoot() {
+          throw new Error('selectBaseRoot must not be reached after a failed runtime patch')
         },
       },
     }
     assert.throws(() => plugin.apply(ctx), /non-configurable/)
     assert.equal(Object.hasOwn(runtime, 'timeout'), true)
     assert.deepEqual(runtime.timeout, { defaultMs: 1000, maxMs: 2000 })
+  })
+
+  it('fails activation and restores the runtime when the tools base-root lookup cannot be wrapped', async () => {
+    const runtime = {
+      get timeout() {
+        return { defaultMs: 1000, maxMs: 2000 }
+      },
+      resolve(request) {
+        return request
+      },
+    }
+    const originalResolve = runtime.resolve
+    const originalTimeout = Object.getOwnPropertyDescriptor(runtime, 'timeout')
+    function effect(fn) {
+      const disposers = []
+      for (const disposer of fn()) disposers.push(disposer)
+      return () => {
+        for (const disposer of disposers.reverse()) disposer()
+      }
+    }
+    const ctx = {
+      get() {
+        return runtime
+      },
+      effect,
+      tools: {},
+    }
+    assert.throws(() => plugin.apply(ctx), /does not provide "selectBaseRoot"/)
+    assert.equal(Object.hasOwn(runtime, 'timeout'), true)
+    assert.deepEqual(runtime.timeout, { defaultMs: 1000, maxMs: 2000 })
+    assert.deepEqual(Object.getOwnPropertyDescriptor(runtime, 'timeout'), originalTimeout)
+    assert.equal(runtime.resolve, originalResolve)
+    assert.equal(runtime.resolve({ program: 'x', timeoutMs: 50 }).timeoutMs, 50)
+  })
+
+  it('notifies tool observers when it starts and stops changing run_code', async () => {
+    const ctx = await makeContext()
+    let changes = 0
+    ctx.on('tools/change', () => { changes++ })
+    const fiber = await applyPlugin(ctx)
+    assert.equal(changes, 1)
+    await fiber.dispose()
+    assert.equal(changes, 2)
+    await ctx.fiber.dispose()
   })
 })
 
@@ -359,7 +437,6 @@ describe('adaptive timeout control', () => {
         return [runCode, other]
       },
     }
-    let host
     const seenArgs = []
     const originalExecute = runCode.execute
     runCode.execute = (args, exec) => {
@@ -379,22 +456,22 @@ describe('adaptive timeout control', () => {
         }
       },
       tools: {
-        setHosts(registry) {
-          host = registry
-          registry.include(roots)
-          return () => {
-            host = undefined
-          }
+        selectBaseRoot() {
+          return roots
+        },
+        setHosts() {
+          throw new Error('setHosts must not be used')
         },
       },
     }
 
     const dispose = plugin.apply(ctx)
-    const definition = host.get('run_code')
+    const view = ctx.tools.selectBaseRoot()
+    const definition = view.get('run_code')
     assert.deepEqual(Object.keys(definition.parameters.properties), ['code', 'description', 'sandbox_permissions'])
-    assert.equal(host.get('other'), other)
-    assert.deepEqual(host.getAll().map((entry) => entry.name), ['run_code', 'other'])
-    assert.equal('timeoutMs' in host.get('other').parameters.properties, true)
+    assert.equal(view.get('other'), other)
+    assert.deepEqual(view.getAll().map((entry) => entry.name), ['run_code', 'other'])
+    assert.equal('timeoutMs' in view.get('other').parameters.properties, true)
 
     const frozen = Object.freeze({ code: 'return 1', description: 'x', deadlineMs: 50 })
     const spec = definition.execute(frozen, {})
@@ -404,6 +481,7 @@ describe('adaptive timeout control', () => {
     assert.deepEqual(runtime.timeout, { defaultMs: 1000, maxMs: 5000 })
 
     dispose()
+    assert.equal(ctx.tools.selectBaseRoot(), roots)
     assert.deepEqual(Object.keys(runCode.parameters.properties), ['code', 'description', 'deadlineMs', 'sandbox_permissions'])
     assert.deepEqual(Object.keys(runCode.parameters.properties).includes('deadlineMs'), true)
     assert.equal(Object.hasOwn(runtime, 'timeout'), true)
@@ -427,7 +505,6 @@ describe('adaptive timeout control', () => {
     }
     const other = { name: 'other', description: 'other', parameters: { type: 'object', properties: {} }, execute() {}, output: {} }
     const roots = { get: (name) => (name === 'run_code' ? runCode : name === 'other' ? other : undefined), getAll: () => [runCode, other] }
-    let offered
     const ctx = {
       get: () => runtime,
       effect(fn) {
@@ -438,19 +515,19 @@ describe('adaptive timeout control', () => {
         }
       },
       tools: {
-        setHosts(registry) {
-          registry.include(roots)
-          offered = registry
-          return () => {
-            offered = undefined
-          }
+        selectBaseRoot() {
+          return roots
+        },
+        setHosts() {
+          throw new Error('setHosts must not be used')
         },
       },
     }
     const dispose = plugin.apply(ctx)
-    const copy = offered.get('run_code')
+    const view = ctx.tools.selectBaseRoot()
+    const copy = view.get('run_code')
     assert.deepEqual(Object.keys(copy.parameters.properties), ['code', 'description'])
-    assert.equal(offered.get('other'), other)
+    assert.equal(view.get('other'), other)
     const result = copy.execute({ code: 'x', description: 'y' }, {})
     assert.equal(result.timeoutMs, null)
     assert.equal(Object.hasOwn(runtime, 'resolve'), true)
@@ -458,6 +535,168 @@ describe('adaptive timeout control', () => {
     assert.deepEqual(Object.keys(runCode.parameters.properties), ['code', 'description'])
     assert.equal(Object.hasOwn(runtime, 'resolve'), true)
     assert.equal(runtime.resolve, Object.getOwnPropertyDescriptor(runtime, 'resolve').value)
+  })
+})
+
+describe('composition with tool-exec-host', () => {
+  it('shares the scope with tool-exec-host in either load order and restores on disposal', async () => {
+    for (const pluginFirst of [true, false]) {
+      const ctx = await makeContext()
+      provideExecHosts(ctx)
+      let pluginFiber
+      if (pluginFirst) pluginFiber = await applyPlugin(ctx)
+      const hostFiber = await applyExecHost(ctx, 'parameter')
+      if (!pluginFirst) pluginFiber = await applyPlugin(ctx)
+      try {
+        const definition = ctx.tools.get('run_code')
+        assert.deepEqual(schemaKeys(definition), ['code', 'description', 'host'])
+        assert.equal(definition.host, 'bound')
+        assert.equal(definition.origin.name, 'run_code')
+        assert.equal(definition.origin.origin.name, 'run_code')
+        assert.equal(ctx.tools.get('run_code'), definition)
+
+        const runtime = rawRuntime(ctx)
+        runtime.requests.length = 0
+        runtime.specs.length = 0
+        const result = await executeRunCode(ctx, {
+          code: 'return 1',
+          description: 'Do nothing',
+          timeoutMs: 5000,
+          host: 'local',
+        })
+        assert.equal(result.results[0].result.isError, false)
+        assert.equal(runtime.requests.at(-1).timeoutMs, null)
+        assert.equal(runtime.specs.at(-1).timeoutMs, null)
+
+        const rejected = await executeRunCode(ctx, {
+          code: 'return 1',
+          description: 'Do nothing',
+          host: 'missing',
+        })
+        assert.equal(rejected.results[0].result.isError, true)
+        assert.match(rejected.results[0].result.error.message, /unknown host "missing"/)
+
+        const agent = { id: 'agent', session: { id: 'session' }, ctx }
+        const step = ToolStep.capture(ctx.tools, agent)
+        assert.equal(step.declares(definition), true)
+        const assembly = await ctx.systemPrompt.assemble({ agent, toolStep: step })
+        assert.match(assembly.sections.find(section => section.name === 'tools:ptc-only').text, /run_code/)
+
+        await hostFiber.dispose()
+        assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description'])
+      } finally {
+        await hostFiber.dispose()
+        await pluginFiber.dispose()
+      }
+      assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description', 'timeoutMs'])
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('shares the scope with the switch style and re-applies after a reload', async () => {
+    const ctx = await makeContext()
+    provideExecHosts(ctx)
+    const hostFiber = await applyExecHost(ctx, 'switch')
+    const first = await applyPlugin(ctx)
+    try {
+      assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description'])
+      assert.equal(ctx.tools.get('change_host'), undefined)
+      const runtime = rawRuntime(ctx)
+      runtime.requests.length = 0
+      const result = await executeRunCode(ctx, { code: 'return 1', description: 'Do nothing', timeoutMs: 5000 })
+      assert.equal(result.results[0].result.isError, false)
+      assert.equal(runtime.requests.at(-1).timeoutMs, null)
+
+      await first.dispose()
+      assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description', 'timeoutMs'])
+      const second = await applyPlugin(ctx)
+      try {
+        assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description'])
+        const again = await executeRunCode(ctx, { code: 'return 1', description: 'Do nothing', timeoutMs: 5000 })
+        assert.equal(again.results[0].result.isError, false)
+        assert.equal(runtime.requests.at(-1).timeoutMs, null)
+      } finally {
+        await second.dispose()
+      }
+    } finally {
+      await hostFiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('leaves other tools and a native root unchanged', async () => {
+    const ctx = await makeContext(FakeRuntime, { root: 'native' })
+    provideExecHosts(ctx)
+    const seen = []
+    const probe = defineTool({
+      name: 'probe',
+      description: 'probe',
+      parameters: { note: { type: 'string' } },
+      host: 'bound',
+      output: { schema: { type: 'null' }, render: () => [{ type: 'text', text: 'ok' }] },
+      execute: (_args, exec) => {
+        seen.push(exec.host)
+        return Promise.resolve(null)
+      },
+    })
+    const plain = defineTool({
+      name: 'plain',
+      description: 'plain',
+      parameters: { timeoutMs: { type: 'number' } },
+      output: { schema: { type: 'null' }, render: () => [{ type: 'text', text: 'ok' }] },
+      execute: () => Promise.resolve(null),
+    })
+    ctx.tools.register(probe)
+    ctx.tools.register(plain)
+    const pluginFiber = await applyPlugin(ctx)
+    const hostFiber = await applyExecHost(ctx, 'parameter')
+    try {
+      const hostedProbe = ctx.tools.get('probe')
+      assert.equal(hostedProbe.origin, probe)
+      assert.deepEqual(schemaKeys(hostedProbe), ['note', 'host'])
+      const hostedPlain = ctx.tools.get('plain')
+      assert.equal(hostedPlain.origin, plain)
+      assert.deepEqual(schemaKeys(hostedPlain), ['timeoutMs'])
+      assert.equal(ctx.tools.get('run_code'), undefined)
+      const result = await executeTool(ctx, 'probe', { note: 'x', host: 'local' })
+      assert.equal(result.results[0].result.isError, false)
+      assert.deepEqual(seen, [undefined])
+    } finally {
+      await hostFiber.dispose()
+      await pluginFiber.dispose()
+    }
+    assert.equal(ctx.tools.get('probe'), probe)
+    assert.deepEqual(schemaKeys(probe), ['note'])
+    assert.equal(ctx.tools.get('plain').parameters.properties.timeoutMs.type, 'number')
+    await ctx.fiber.dispose()
+  })
+
+  it('keeps one wrapper across duplicate instances and restores after the last disposal', async () => {
+    const ctx = await makeContext()
+    provideExecHosts(ctx)
+    const hostFiber = await applyExecHost(ctx, 'parameter')
+    const first = await applyPlugin(ctx)
+    const second = await applyPlugin(ctx)
+    try {
+      assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description', 'host'])
+      await first.dispose()
+      assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description', 'host'])
+      const runtime = rawRuntime(ctx)
+      runtime.requests.length = 0
+      const result = await executeRunCode(ctx, {
+        code: 'return 1',
+        description: 'Do nothing',
+        timeoutMs: 5000,
+        host: 'local',
+      })
+      assert.equal(result.results[0].result.isError, false)
+      assert.equal(runtime.requests.at(-1).timeoutMs, null)
+      await second.dispose()
+      assert.deepEqual(schemaKeys(ctx.tools.get('run_code')), ['code', 'description', 'timeoutMs', 'host'])
+    } finally {
+      await hostFiber.dispose()
+      await ctx.fiber.dispose()
+    }
   })
 })
 
