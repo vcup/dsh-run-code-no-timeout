@@ -10,7 +10,7 @@ const PACKAGE_DIR = dirname(PLUGIN_DIR)
 const CORDIS_ORIGINAL = Symbol.for('cordis.original')
 const OFFERS_BINDING = Object.getOwnPropertySymbols
 const DSH_PACKAGES = process.env.DSH_NODE_MODULES
-  ?? '/home/vcup/.local/share/fnm/node-versions/v26.15.0/installation/lib/node_modules/@deepseek-ai/dsh/node_modules'
+  ?? join(dirname(process.execPath), '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules')
 
 async function dshModule(name) {
   return import(pathToFileURL(join(DSH_PACKAGES, '@deepseek-ai', name, 'lib', 'index.js')).href)
@@ -26,7 +26,11 @@ const { defineTool } = toolsModule
 const PtcRuntime = (await dshModule('dsh-ptc-runtime')).default
 const PtcPlugin = await dshModule('dsh-tool-registry-ptc')
 const NativeRoot = await dshModule('dsh-tool-registry-native')
-const ToolExecHost = await dshModule('dsh-tool-exec-host')
+const ExecHostPlugin = existsSync(join(DSH_PACKAGES, '@deepseek-ai', 'dsh-exec-host-policy', 'lib', 'index.js'))
+  ? await dshModule('dsh-exec-host-policy')
+  : await dshModule('dsh-tool-exec-host')
+const FsLocal = (await dshModule('dsh-fs-local')).default
+const WorkingDirectory = (await dshModule('dsh-working-directory')).default
 const { ToolStep } = await import(pathToFileURL(join(DSH_PACKAGES, '@deepseek-ai', 'dsh-tools', 'lib', 'pipeline.js')).href)
 
 class FakeRuntime extends PtcRuntime {
@@ -64,6 +68,8 @@ async function makeContext(Runtime = FakeRuntime, options = {}) {
   await ctx.plugin(SessionProjections)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(FsLocal, { cwd: process.cwd() })
+  await ctx.plugin(WorkingDirectory, { defaultDirectory: process.cwd() })
   await ctx.plugin(Runtime)
   if (options.root === 'native') await ctx.plugin(NativeRoot)
   else if (options.root !== false) await ctx.plugin(PtcPlugin)
@@ -76,22 +82,19 @@ async function applyPlugin(ctx) {
   return fiber
 }
 
-/** Provide the execution-host services tool-exec-host injects. */
+/** Provide the execution-host registry that exec-host-policy and tool-exec-host inject. */
 function provideExecHosts(ctx) {
   ctx.provide('execHosts', {
     list: () => [{ handle: 'build', displayName: 'Build box' }],
     handle: (value) => value,
     define: () => () => { throw new Error('exec host define is not used') },
   })
-  ctx.provide('workingDirectory', { get: () => process.cwd(), host: () => undefined })
 }
 
-/** Load tool-exec-host in one style over the context's current root. */
+/** Load the execution-host policy plugin (tool-exec-host before DSH 0.4, exec-host-policy from 0.4) in one style. */
 async function applyExecHost(ctx, style = 'parameter') {
-  const config = style === 'parameter'
-    ? { style, parameter: 'host', allowHostSwitch: false }
-    : { style, allowHostSwitch: false }
-  const fiber = ctx.plugin(ToolExecHost, ToolExecHost.Config(config))
+  const config = style === 'parameter' ? { style, parameter: 'host' } : { style }
+  const fiber = ctx.plugin(ExecHostPlugin, ExecHostPlugin.Config(config))
   await fiber
   return fiber
 }
@@ -538,8 +541,8 @@ describe('adaptive timeout control', () => {
   })
 })
 
-describe('composition with tool-exec-host', () => {
-  it('shares the scope with tool-exec-host in either load order and restores on disposal', async () => {
+describe('composition with execution-host policy', () => {
+  it('shares the scope with the execution-host registry in either load order and restores on disposal', async () => {
     for (const pluginFirst of [true, false]) {
       const ctx = await makeContext()
       provideExecHosts(ctx)

@@ -15,7 +15,8 @@
  * Other tools, their schemas and deadlines, and cancelling `run_code` through
  * its call signal are unchanged. The wrapper reads the selected root below any
  * execution host registry, so it does not occupy the scope's host registry
- * slot and composes with registries such as `tool-exec-host`.
+ * slot and composes with registries such as `tool-exec-host` (before DSH 0.4)
+ * and `exec-host-policy` (from DSH 0.4).
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 

@@ -11,13 +11,13 @@
 
 ## 与执行主机插件共存
 
-插件不选择执行主机注册表，也不使用 `ctx.tools.setHosts()`。它包装执行主机注册表之下的所选工具根，因此 `tool-exec-host` 可以在同一作用域选择自己的注册表，两个插件各自完成修改：
+插件不选择执行主机注册表，也不使用 `ctx.tools.setHosts()`。它包装执行主机注册表之下的所选工具根，因此执行主机策略插件（DSH 0.4 前为 `tool-exec-host`，0.4 起为 `exec-host-policy`）可以在同一作用域选择自己的注册表，两个插件各自完成修改：
 
-- 加载顺序无关：先加载本插件或先加载 `tool-exec-host`，`run_code` 的最终条目相同。
-- 在 `parameter` 样式下，`run_code` 保留 `tool-exec-host` 的主机参数，只去掉超时控件。
+- 加载顺序无关：先加载本插件或先加载执行主机策略插件，`run_code` 的最终条目相同。
+- 在 `parameter` 样式下，`run_code` 保留执行主机策略插件的主机参数，只去掉超时控件。
 - 在 `switch` 样式下，`run_code` 保留主机绑定，只去掉超时控件。
 - 其他工具和其他执行主机行为（包括主机参数校验）不变。
-- 释放本插件会恢复超时控件，而 `tool-exec-host` 保持生效；释放 `tool-exec-host` 后本插件的修改仍在。
+- 释放本插件会恢复超时控件，而执行主机策略插件保持生效；释放执行主机策略插件后本插件的修改仍在。
 
 插件在开始和停止修改 `run_code` 时会发出 `tools/change`，让观察者刷新所看到的条目。
 
@@ -25,7 +25,7 @@
 
 插件不写死超时参数名。它会分别读取带超时能力与屏蔽超时能力时的 `run_code` 参数 schema，把只在前者出现的属性识别为超时控件。如果已安装的 PTC 注册表改了该控件的名称或结构，但仍由 `runtime.timeout` 派生，插件会自动移除并忽略新的属性。对 `run_code` 调用，运行时请求和解析后的执行规格始终强制为 `timeoutMs: null`。
 
-已在 DSH `0.3.0-rc.3`、已安装的 Node PTC 运行时、`dsh-tool-registry-ptc`、`dsh-tool-registry-native` 与 `dsh-tool-exec-host` 上测试。
+已在 DSH `0.3.0-rc.5` 与 `0.4.0-rc.1`、已安装的 Node PTC 运行时、`dsh-tool-registry-ptc`、`dsh-tool-registry-native` 与执行主机策略插件（0.3 为 `dsh-tool-exec-host`，0.4 为 `dsh-exec-host-policy`）上测试。
 
 限制：
 
@@ -43,4 +43,4 @@
 node --test test/*.test.mjs
 ```
 
-测试使用已安装的 DSH 包（`@deepseek-ai/cordis`、`dsh-tools`、`dsh-tool-registry-ptc`、`dsh-tool-registry-native`、`dsh-tool-exec-host`、`dsh-ptc-runtime`、`dsh-session-data-persisted`、`dsh-session-projection`、`dsh-system-prompt`）。如安装路径不同，可将 `DSH_NODE_MODULES` 指向包含 `@deepseek-ai` 包的目录。
+测试使用已安装的 DSH 包（`@deepseek-ai/cordis`、`dsh-tools`、`dsh-tool-registry-ptc`、`dsh-tool-registry-native`、`dsh-tool-exec-host` 或 `dsh-exec-host-policy`、`dsh-fs-local`、`dsh-working-directory`、`dsh-ptc-runtime`、`dsh-session-data-persisted`、`dsh-session-projection`、`dsh-system-prompt`）。如安装路径不同，可将 `DSH_NODE_MODULES` 指向包含 `@deepseek-ai` 包的目录。
